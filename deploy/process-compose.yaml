@@ -1,0 +1,8 @@
+version: "0.5"
+processes:
+  capy-instabox-bridge:
+    # Start Process Compose from the checkout root. Keep .env out of Git.
+    command: "node --env-file=.env src/main.js"
+    availability:
+      restart: "on_failure"
+      backoff_seconds: 10
