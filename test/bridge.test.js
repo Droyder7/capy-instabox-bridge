@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {once} from 'node:events';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
+import {fileURLToPath} from 'node:url';
 import {setTimeout as wait} from 'node:timers/promises';
-import {config} from '../src/main.js';
+import {config} from '../src/bridge.js';
 import {state} from '../src/state.js';
 import {observer,Watcher} from '../src/watch.js';
 import {Lease} from '../src/lease.js';
@@ -89,9 +90,20 @@ test('HTTP client sends credentials only to fixed matching origin; no redirects,
   assert.equal(calls[1][1].headers['Last-Event-ID'],'clean-cursor');assert.equal(calls[0][1].headers['X-API-Key'],undefined);assert.equal(calls[2][1].headers.Authorization,undefined);
 });
 
+function symlinkEntry(t){
+  const dir=temp(t),release=join(dir,'release');
+  symlinkSync(fileURLToPath(new URL('../',import.meta.url)),release,'dir');
+  return join(release,'src','main.js');
+}
+test('a symlink launch with missing credentials logs a startup failure instead of exiting silently',t=>{
+  const child=spawnSync(process.execPath,[symlinkEntry(t)],{env:{},encoding:'utf8',timeout:2000});
+  assert.equal(child.status,1);assert.match(child.stderr,/Bridge did not start/);
+});
+
 // Exercise the actual CLI, using test-only Node preload to route fixed vendor hosts
 // exclusively to loopback. No external DNS, real secrets, messages, or machine calls.
-test('CLI: a fresh event wakes the mock asleep machine before the deadline; same command finishes and lease releases', {timeout:15000},async t=>{
+for(const wrapped of [false,true])
+test('CLI '+(wrapped?'through supervisor import and symlink':'direct')+': fresh event, timely wake, finish and lease release', {timeout:15000},async t=>{
   const dir=temp(t);let stream;const operations=[],headers=[];let firstLeaseTime=0;
   const server=createServer((req,res)=>{
     const path=req.url.split('?')[0];headers.push(req.headers);
@@ -106,10 +118,16 @@ test('CLI: a fresh event wakes the mock asleep machine before the deadline; same
     return res.writeHead(404).end();
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>{server.closeAllConnections();server.close()});
-  const child=spawn(process.execPath,['--import',new URL('./local-fetch.mjs',import.meta.url).href,'src/main.js'],{env:{...process.env,...fixture,BRIDGE_STATE_DIR:dir,BRIDGE_LIVE:'true',ONLY_INSTABOX_CONFIRMED:'true',CAPY_THREAD_IDS:'jam_test',BRIDGE_TEST_PORT:String(server.address().port)},stdio:['ignore','pipe','pipe']});
+  let launch=['src/main.js'];
+  if(wrapped){
+    const wrapper=join(dir,'supervisor.mjs');
+    writeFileSync(wrapper,"import {pathToFileURL} from 'node:url'; await import(pathToFileURL(process.argv[2]).href);");
+    launch=[wrapper,symlinkEntry(t)];
+  }
+  const child=spawn(process.execPath,['--import',new URL('./local-fetch.mjs',import.meta.url).href,...launch],{env:{...process.env,...fixture,BRIDGE_STATE_DIR:dir,BRIDGE_LIVE:'true',ONLY_INSTABOX_CONFIRMED:'true',CAPY_THREAD_IDS:'jam_test',BRIDGE_TEST_PORT:String(server.address().port)},stdio:['ignore','pipe','pipe']});
   t.after(()=>child.kill('SIGKILL'));let output='';child.stdout.on('data',c=>{output+=c});child.stderr.on('data',c=>{output+=c});
   const until=async(pred)=>{for(let i=0;i<300&&!pred();i++)await wait(10);assert.ok(pred(),output)};
-  await until(()=>stream);await wait(50);assert.deepEqual(operations,[]);
+  await until(()=>stream);await wait(50);assert.deepEqual(operations,[]);assert.match(output,/live_start/);assert.match(output,/watching/);
   const start=Date.now(),marker='secret-fixture-never-log';
   stream.write('id: row-user\nevent: transcript\ndata: '+JSON.stringify({id:'newmsg',source:'user',text:marker,createdAt:new Date().toISOString()})+'\n\n');
   stream.write('event: status\ndata: {"threadId":"jam_test","status":"working"}\n\n');
